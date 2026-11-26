@@ -12,7 +12,7 @@ import { version } from './version';
 import { withDeliveryHelp } from './delivery-help';
 import { DialogueBudget } from './dialogue';
 import { CompactAccess, type CompactAccessMode } from './compact-access';
-import { compactMarker } from './compact';
+import { checkCompactThreshold, compactRequest, type CompactSkip } from './compact';
 import { formatPeerInput } from './peer-input';
 import type { TurnFailure } from './turn-failure';
 import type { ReplyBlocked } from './reply-blocked';
@@ -586,7 +586,7 @@ export class Bridge {
       }
       return;
     }
-    await this.acceptIncoming(frame.msg_id, peer, frame.message.content, senderMode(frame.message.content) ?? null, compactMarker(frame.message.content) ? 'compact-request' : 'message', 'steer', frame.local_chain ?? null, localChain(frame, peer, authenticated));
+    await this.acceptIncoming(frame.msg_id, peer, frame.message.content, senderMode(frame.message.content) ?? null, compactRequest(frame.message.content) ? 'compact-request' : 'message', 'steer', frame.local_chain ?? null, localChain(frame, peer, authenticated));
   }
 
   private async acceptIncoming(id: string, peer: Peer, text: string, mode: string | null, kind: string, delivery: DeliveryMode = 'steer', fullChain: string | null = null, verifiedLocal = false) {
@@ -907,6 +907,10 @@ export class Bridge {
     if (!this.compactAllowed(message, peer)) {
       await refuse('compact_access_required: authenticated Claude needs a grant in this chat or profile-wide full trust'); return;
     }
+    const request = compactRequest(message.text);
+    if (request?.kind === 'conditional' && request.abovePercent === null) {
+      await refuse('invalid_threshold: abovePercent must be a number between 0 and 100'); return;
+    }
     const body = '[bridge:compact]';
     const reason = this.guard.admit(`${message.peer_address}:${message.peer_start ?? ''}`, body, hopChain(message.text), this.ownHop());
     if (reason) {
@@ -948,13 +952,17 @@ export class Bridge {
       "SELECT * FROM compaction_requests WHERE status IN ('waiting','submitting','submitted') ORDER BY rowid LIMIT 1").get();
     if (!row) return;
     const message = this.db.query<Message, [string]>('SELECT * FROM messages WHERE id=?').get(row.id)!;
-    const finish = async (status: string, reason: string) => {
+    const request = compactRequest(message.text);
+    const abovePercent = request?.kind === 'conditional' ? request.abovePercent ?? undefined : undefined;
+    const finish = async (status: string, reason: string, threshold?: CompactSkip) => {
       this.db.run('UPDATE compaction_requests SET status=?,reason=? WHERE id=?', [status, reason, row.id]);
       this.db.run('UPDATE messages SET status=?,status_reason=? WHERE id=?', [`compact-${status}`, reason, row.id]);
-      await this.receipt({ ...message, status_reason: reason }, status === 'completed' ? 'delivered' : 'refused');
-      await this.compactNotice(message, row.notice_id, status, reason);
+      if (abovePercent === undefined) await this.receipt({ ...message, status_reason: reason }, status === 'completed' ? 'delivered' : 'refused');
+      await this.compactNotice(message, row.notice_id, status, reason, { threshold });
       for (const pending of this.db.query<Message, []>("SELECT * FROM messages WHERE status='pending' AND kind='message' ORDER BY created_at,rowid").all()) await this.route(pending);
     };
+    const finishSkipped = (skip: CompactSkip) => finish('skipped',
+      skip.reasonCode === 'below_threshold' ? 'Context usage did not exceed the threshold' : 'No current context usage was available', skip);
     const waiting = async (reason: string, resetQuiet = true) => {
       if (!this.db.run(`UPDATE compaction_requests SET reason=?,quiet_since=CASE WHEN ? THEN NULL ELSE quiet_since END
         WHERE id=? AND status='waiting'`, [reason, resetQuiet ? 1 : 0, row.id]).changes) return;
@@ -966,15 +974,23 @@ export class Bridge {
         await finish('refused', 'Compact permission, peer identity or inbox policy changed'); return;
       }
       if (Date.now() >= row.deadline) { await finish(row.status === 'waiting' ? 'expired' : 'unknown', 'Compaction deadline reached; no automatic resubmission'); return; }
-      const observation = await readCompactions(this.target(), this.threadId);
+      const observation = await readCompactions(this.target(), this.threadId, row.status === 'waiting' && abovePercent !== undefined);
       if (observation.runtime.mode === 'unknown') { await waiting('permissions_unknown: waiting for known native permissions'); return; }
       if (!row.approved && this.decision(message, observation.runtime.mode) !== 'accept') { await finish('refused', 'Native permission mode changed before compaction'); return; }
       if (row.status === 'waiting') {
         await this.syncInputs();
-        if (observation.runtime.status === 'unknown') { await waiting('native_state_unavailable: waiting for known native runtime'); return; }
+        if (observation.runtime.status === 'unknown') {
+          if (abovePercent !== undefined) await finish('refused', 'native_state_unavailable: Codex did not report a usable runtime state');
+          else await waiting('native_state_unavailable: waiting for known native runtime');
+          return;
+        }
         if (observation.runtime.status !== 'idle') { await waiting('recipient_busy: waiting for the current turn to end'); return; }
         if (observation.running.length) { await waiting('compaction_running: waiting for an existing native compaction'); return; }
         if (this.incomingMessages || this.unreadCount()) { await waiting('unread_input: waiting for bridge input to be consumed'); return; }
+        if (abovePercent !== undefined) {
+          const skip = checkCompactThreshold(abovePercent, observation.usedPercent);
+          if (skip) { await finishSkipped(skip); return; }
+        }
         if (row.quiet_since === null) {
           this.db.run('UPDATE compaction_requests SET quiet_since=? WHERE id=?', [Date.now(), row.id]);
           await waiting('quiet_period: waiting for a stable idle boundary', false); return;
@@ -986,8 +1002,10 @@ export class Bridge {
         this.db.run("UPDATE compaction_requests SET status='submitting',baseline=?,started_at=? WHERE id=?",
           [JSON.stringify([...observation.completed, ...observation.running]), Date.now(), row.id]);
         try {
-          if (!await compactCodex(this.target(), this.threadId, observation.runtime.mode)) {
+          const outcome = await compactCodex(this.target(), this.threadId, observation.runtime.mode, abovePercent);
+          if (outcome !== true) {
             this.budget.refund(row.notice_id);
+            if (outcome) { await finishSkipped(outcome); return; }
             this.db.run("UPDATE compaction_requests SET status='waiting',quiet_since=NULL WHERE id=?", [row.id]);
             await waiting('recipient_changed: native state changed before dispatch'); return;
           }
@@ -1021,7 +1039,7 @@ export class Bridge {
   }
 
   private async compactNotice(message: Message, noticeId: string, status: string, reason: string,
-    options: { progress?: boolean; deadline?: number; pendingRequestId?: string; spareResult?: boolean } = {}) {
+    options: { progress?: boolean; deadline?: number; pendingRequestId?: string; spareResult?: boolean; threshold?: CompactSkip } = {}) {
     const old = this.db.query<{ status: string }, [string]>('SELECT status FROM messages WHERE id=?').get(noticeId);
     if (old && old.status !== 'compact-notice-reserved') return;
     try {
@@ -1031,7 +1049,7 @@ export class Bridge {
       // Progress and duplicate replies leave at least one slot for the final result.
       if (!this.budget.reserve(noticeId, options.spareResult ? 1 : 0)) return;
       const text = JSON.stringify({ event: options.progress ? 'compact_status' : 'compact_result', requestId: message.id,
-        status, detail: reason, deadline: options.deadline, pendingRequestId: options.pendingRequestId });
+        status, detail: reason, deadline: options.deadline, pendingRequestId: options.pendingRequestId, ...options.threshold });
       const kind = options.progress ? 'compact-status' : 'compact-result';
       const receiver = this.receiver();
       const short = hopChain(message.text);

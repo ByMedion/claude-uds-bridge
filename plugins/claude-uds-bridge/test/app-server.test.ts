@@ -6,6 +6,26 @@ import { peers } from '../src/claude';
 import { appServer } from './app-server-fixture';
 import { watchCodex } from '../src/codex';
 
+test('a conditional compaction declines stale or unavailable token usage before dispatch', async () => {
+  const server = await appServer();
+  try {
+    const reading = [
+      { type: 'turn_context', payload: { model: 'fixture-model' } },
+      { type: 'event_msg', payload: { type: 'token_count', info: {
+        last_token_usage: { total_tokens: 800 }, model_context_window: 1000,
+        total_token_usage: { total_tokens: 3000 },
+      } } },
+    ];
+    for (const newer of [{ type: 'compacted' }, { type: 'turn_context', payload: { model: 'another-model' } },
+      { type: 'event_msg', payload: { type: 'task_started' } }]) {
+      server.setRollout([...reading, newer]);
+      expect(await withAppServer(server.path, server.threadId, client => client.compact('prompting', 75)))
+        .toEqual({ reasonCode: 'usage_unavailable', abovePercent: 75, usedPercent: null });
+    }
+    expect(server.submissions).toEqual([]);
+  } finally { await server.close(); }
+});
+
 test('a CLI session registers without desktop IPC and withdraws at SessionEnd', async () => {
   const server = await appServer();
   const configDir = join(server.root, 'claude');

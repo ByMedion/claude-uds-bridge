@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { extname, isAbsolute, join } from 'node:path';
 import { maxLineLength, peers, uuid } from './claude';
 import { Bridge, expirySchema, policySchema } from './bridge';
+import { conditionalCompactFeature } from './compact';
 import { HeldDialogs } from './held-dialogs';
 import { version } from './version';
 import { diagnoseConnection } from './diagnostics';
@@ -70,6 +71,7 @@ server.registerTool('list_sessions', { description: 'List live local sessions wi
       cwd: peer.cwd, status: peer.status,
       deliveryModes: ['steer'],
       bridgeVersion: peer.bridgeVersion ?? null, supportsCompactRequests: peer.peerFeatures.includes('compact_request'),
+      supportsConditionalCompact: peer.peerFeatures.includes(conditionalCompactFeature),
       startedAt: peer.startedAt === undefined ? null : new Date(peer.startedAt).toISOString() }))
     .sort((first, second) => (second.startedAt ?? '').localeCompare(first.startedAt ?? ''))));
 server.registerTool('send_message', { description: 'Send authorized ordinary text to a freshly listed Claude session by sessionId. Text joins its active turn or starts one when idle; no marker or delivery argument is needed. socket-written confirms a socket write, not processing; the answer arrives separately and you can continue other work. For unknown, inspect status before any resend; never automatically replay an uncertain message. notify_when_idle alone creates one idle subscription without text; set it once. Batch related text: 100 automatic text sends are shared across recipients and restarts; only a confirmed new human input in this Codex chat renews them. Use native tools for a Codex recipient.',

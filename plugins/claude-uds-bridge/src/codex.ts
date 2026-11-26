@@ -122,11 +122,12 @@ export function readCodexContext(target: Target, threadId: string): Promise<Code
     : withAppServer(target.path, threadId, server => server.context());
 }
 
-export function readCompactions(target: Target, threadId: string) {
+export function readCompactions(target: Target, threadId: string, includeUsage = false) {
   return target.kind === 'desktop' ? readDesktopCompactions(target.path, threadId)
-    : withAppServer(target.path, threadId, server => server.compactionState());
+    : withAppServer(target.path, threadId, server => server.compactionState(includeUsage));
 }
-export function compactCodex(target: Target, threadId: string, expectedMode?: Runtime['mode']) {
-  return target.kind === 'desktop' ? compactDesktop(target.path, threadId, expectedMode)
-    : withAppServer(target.path, threadId, server => server.compact(expectedMode));
+export function compactCodex(target: Target, threadId: string, expectedMode?: Runtime['mode'], abovePercent?: number) {
+  return target.kind === 'desktop'
+    ? abovePercent === undefined ? compactDesktop(target.path, threadId, expectedMode) : Promise.resolve(false)
+    : withAppServer(target.path, threadId, server => server.compact(expectedMode, abovePercent));
 }

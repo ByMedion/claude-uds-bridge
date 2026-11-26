@@ -16,6 +16,19 @@ Claude uses its existing native `SendMessage` with exactly this standalone text:
 
 This is a dedicated bridge operation. Ordinary `/compact` text and messages with additional prose remain peer input. The request must arrive over an authenticated peer socket with a current registry/process identity and a native envelope bound to its address. `from-session` is an opaque native label; Claude Desktop can use `local_<id>` rather than its registry UUID. JSON trust flags grant nothing.
 
+## Conditional compact
+
+Use one native `SendMessage` with an exact standalone marker and a receiver that advertises `compact_if`. The default threshold is **75%**. An explicit `abovePercent` applies to that request and accepts a percentage from 0 through 100, including decimals.
+
+```text
+[bridge:compact-if]
+[bridge:compact-if abovePercent=82.5]
+```
+
+Choose one of the two forms. A reading at or below the threshold returns `compact_result` with `status: skipped`, `reasonCode: below_threshold`, `usedPercent`, and `abovePercent`. If the receiver has no usable reading, it returns `skipped` with `reasonCode: usage_unavailable`. A malformed threshold is refused. A valid reading must belong to the current model and follow the latest context replacement and turn boundary. This version supports usage readings on the app-server transport.
+
+The receiver checks the percentage at an idle boundary and checks again on the owner connection just before dispatch. It uses last-request total tokens divided by the reported model context window, as Desktop does. A native runtime error blocks conditional compaction. Progress and completion use the existing `compact_status` and `compact_result` events. Check `supportsConditionalCompact` in bridge discovery before sending the new marker to a receiver.
+
 ## Execution and completion
 
 The bridge applies the existing inbox/permission policy, duplicate/hop/rate checks and the selected compact-access policy. Full trust changes only the compact grant check: it never grants ordinary-message or Codex execution permissions, includes no Codex peer, and still requires socket authentication. A permission mismatch can hold the request for the normal human review. Approval of that one held request does not grant another peer or chat compact access. Explicit hold/refuse or revocation before dispatch stops the operation.
@@ -30,7 +43,7 @@ A guard-admitted duplicate from an authenticated, granted sender receives a `com
 
 A final `compact_result` message includes the original request message ID and status (`completed`, `refused`, `expired`, or `unknown`). Claude must wait for completed before assigning the next job in that chat. For unknown, inspect status rather than sending another compact request. A refused unauthenticated/ungranted request receives a refusal receipt; it does not start an unsolicited model turn in Claude. Notifications themselves remain subject to transport failure and sender limits.
 
-`status.compactions` retains recent operation states/reasons; `status.compactAccess` lists individual Claude session grants; `status.compactAccessMode` is per-chat or all-claude (profile-wide). `compactReadiness` reports whether the current receiver can apply the saved policy; action=accept from the human form only means the setting was saved. An incompatible older receiver must be upgraded before Claude sends a new request. `list_sessions.supportsCompactRequests` advertises protocol support, not permission. The automatically attached guide is revision 6, so an existing Claude session receives the new usage instructions on its next ordinary authorized bridge message.
+`status.compactions` retains recent operation states/reasons; `status.compactAccess` lists individual Claude session grants; `status.compactAccessMode` is per-chat or all-claude (profile-wide). `compactReadiness` reports whether the current receiver can apply the saved policy; action=accept from the human form only means the setting was saved. An incompatible older receiver must be upgraded before Claude sends a new request. `list_sessions.supportsCompactRequests` advertises protocol support, not permission. The automatically attached guide is revision 7, so an existing Claude session receives the new usage instructions on its next ordinary authorized bridge message.
 
 ## Budget and lifecycle
 

@@ -7,10 +7,12 @@ import type { Runtime } from './desktop';
 import type { Inputs } from './desktop-input';
 import { appServerTurnFailure, type TurnFailureHandler } from './turn-failure';
 import type { AppServerReplyObserver } from './reply-blocked';
+import { checkCompactThreshold } from './compact';
+import { contextUsagePercent } from './context-usage';
 import { version } from './version';
 
 const statusSchema = z.object({ type: z.string() });
-const threadSchema = z.object({ id: uuid, status: statusSchema, cwd: z.string().optional(), canAcceptDirectInput: z.boolean().nullable().optional() });
+const threadSchema = z.object({ id: uuid, status: statusSchema, cwd: z.string().optional(), path: z.string().nullish(), canAcceptDirectInput: z.boolean().nullable().optional() });
 const permissionsSchema = z.object({ approvalPolicy: z.union([z.string(), z.record(z.string(), z.unknown())]),
   sandboxPolicy: z.object({ type: z.string() }) });
 const packetSchema = z.object({ id: z.union([z.string(), z.number()]).optional(), result: z.unknown().optional(),
@@ -29,6 +31,7 @@ export class AppServer {
   private pending = new Map<string, ReturnType<typeof Promise.withResolvers<unknown>>>();
   private mode: Runtime['mode'] = 'unknown';
   private settingsReceived = false;
+  private model?: string;
   private stopped = false;
   private disconnectError?: Error;
   private onState?: (state: Runtime) => void;
@@ -118,19 +121,24 @@ export class AppServer {
 
   async hooks() { return this.request('hooks/list', { threadId: this.threadId }); }
 
-  async compactionState() {
+  async compactionState(includeUsage = false) {
     const context = await this.context();
     const page = z.object({ data: z.array(z.object({ item: z.object({ id: z.string(), type: z.string() }), completedAtMs: z.number().nullable().optional() })) })
       .parse(await this.request('thread/items/list', { threadId: this.threadId, limit: 100, sortDirection: 'desc' }));
     const items = page.data.filter(row => row.item.type === 'contextCompaction');
     return { cwd: context.cwd, runtime: context.runtime,
+      ...(includeUsage && context.runtime.status === 'idle' && { usedPercent: contextUsagePercent(context.rolloutPath, this.model) }),
       completed: items.filter(row => row.completedAtMs != null).map(row => row.item.id),
       running: items.filter(row => row.completedAtMs == null).map(row => row.item.id) };
   }
 
-  async compact(expectedMode?: Runtime['mode']) {
-    const before = await this.compactionState();
+  async compact(expectedMode?: Runtime['mode'], abovePercent?: number) {
+    const before = await this.compactionState(abovePercent !== undefined);
     if (before.runtime.status !== 'idle' || before.runtime.mode === 'unknown' || expectedMode && before.runtime.mode !== expectedMode || before.running.length) return false;
+    if (abovePercent !== undefined) {
+      const skip = checkCompactThreshold(abovePercent, before.usedPercent);
+      if (skip) return skip;
+    }
     await this.request('thread/compact/start', { threadId: this.threadId });
     return true;
   }
@@ -142,19 +150,20 @@ export class AppServer {
     }
     // Same loaded-thread permission refresh used by the existing receiver observer.
     if (this.mode === 'unknown') await this.observe(() => {});
-    return { cwd: thread.cwd, owner: this.threadId, runtime: await this.runtime(), hasExecutionEnvironments: false };
+    return { cwd: thread.cwd, owner: this.threadId, runtime: await this.runtime(), hasExecutionEnvironments: false, rolloutPath: thread.path };
   }
 
   async observe(onState: (state: Runtime) => void, onTurnFailure?: TurnFailureHandler, inspectReply?: AppServerReplyObserver) {
     this.onTurnFailure = onTurnFailure;
     this.inspectReply = inspectReply;
     const snapshot = z.object({ thread: threadSchema, approvalPolicy: permissionsSchema.shape.approvalPolicy,
-      sandbox: permissionsSchema.shape.sandboxPolicy }).parse(
+      sandbox: permissionsSchema.shape.sandboxPolicy, model: z.string().optional() }).parse(
       await this.request('thread/resume', { threadId: this.threadId, excludeTurns: true }));
     if (snapshot.thread.id !== this.threadId || snapshot.thread.status.type === 'notLoaded' || snapshot.thread.canAcceptDirectInput === false) {
       throw new ThreadUnavailable('The resumed thread does not accept direct input');
     }
     if (!this.settingsReceived) this.mode = permissionMode({ approvalPolicy: snapshot.approvalPolicy, sandboxPolicy: snapshot.sandbox });
+    this.model = snapshot.model;
     this.onState = onState;
     await this.refresh();
   }

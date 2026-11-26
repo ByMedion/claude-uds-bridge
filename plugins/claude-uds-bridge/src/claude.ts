@@ -10,6 +10,7 @@ import { dirname, join, basename, isAbsolute } from 'node:path';
 import { once } from 'node:events';
 import { z } from 'zod';
 import { BurstBudget } from './guard';
+import { conditionalCompactFeature } from './compact';
 import { version } from './version';
 
 export const uuid = z.uuid();
@@ -154,7 +155,7 @@ export async function register(configDir: string, sessionId: string, address: st
     ...(process.platform === 'darwin' ? { pidDomain: 'darwin' } : {}),
     kind: 'interactive', entrypoint: 'codex-claude-uds-bridge', messagingSocketPath: socketPath(address),
     status, statusUpdatedAt: Date.now(), bridgeVersion: version,
-    peerFeatures: ['notify_idle', 'local_chain', 'compact_request', 'compact_profile_access'] };
+    peerFeatures: ['notify_idle', 'local_chain', 'compact_request', 'compact_profile_access', conditionalCompactFeature] };
   writeFileSync(path, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
   const check = () => {
     const current = z.object({ sessionId: uuid, procStart: z.string() }).parse(ownedJson(path, 256 * 1024));

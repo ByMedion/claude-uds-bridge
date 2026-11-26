@@ -1,6 +1,7 @@
 import { test, expect } from 'bun:test';
 import { Bridge } from '../src/bridge';
-import { compactMarker, desktopCompactions } from '../src/compact';
+import { compactRequest, desktopCompactions } from '../src/compact';
+import { appServer } from './app-server-fixture';
 import { compactFixture, eventually } from './compact-fixture';
 
 test('compact needs per-chat user permission and socket authentication; slash commands stay plain input', async () => {
@@ -65,9 +66,13 @@ test('loss of native compact acknowledgement never causes an automatic resubmiss
 }, 10000);
 
 test('only exact compact markers and explicit native completion evidence are accepted', () => {
-  expect(compactMarker('[bridge:compact]')).toBe(true);
-  expect(compactMarker('[bridge:compact]\nrun arbitrary extra work')).toBe(false);
-  expect(compactMarker('/compact')).toBe(false);
+  expect(compactRequest('[bridge:compact]')).toEqual({ kind: 'unconditional' });
+  expect(compactRequest('[bridge:compact]\nrun arbitrary extra work')).toBeNull();
+  expect(compactRequest('/compact')).toBeNull();
+  expect(compactRequest('[bridge:compact-if]')).toEqual({ kind: 'conditional', abovePercent: 75 });
+  expect(compactRequest('[bridge:compact-if abovePercent=82.5]')).toEqual({ kind: 'conditional', abovePercent: 82.5 });
+  expect(compactRequest('[bridge:compact-if abovePercent=101]')).toEqual({ kind: 'conditional', abovePercent: null });
+  expect(compactRequest('[bridge:compact-if abovePercent=75]\nextra work')).toBeNull();
   const runtime = { status: 'idle' as const, mode: 'prompting' as const };
   const state = desktopCompactions({ turns: [{ items: [
     { id: 'pending', type: 'contextCompaction', completed: false, source: 'manual' },
@@ -180,3 +185,33 @@ test('bridge text arriving during submitted compact waits until explicit complet
     expect(f.desktop.submissions).toHaveLength(1);
   } finally { await f.close(); }
 }, 10000);
+
+test('conditional compact at the default threshold skips and an override reaches native dispatch', async () => {
+  const f = await compactFixture();
+  const server = await appServer(undefined, f.desktop.threadId);
+  try {
+    f.bridge.setTarget({ kind: 'app-server', path: server.path });
+    server.setRollout([
+      { type: 'event_msg', payload: { type: 'task_started' } },
+      { type: 'turn_context', payload: { model: 'fixture-model' } },
+      { type: 'event_msg', payload: { type: 'token_count', info: {
+        last_token_usage: { total_tokens: 750 }, model_context_window: 1000,
+      } } },
+      { type: 'event_msg', payload: { type: 'task_complete' } },
+    ]);
+    const denied = await f.request('[bridge:compact-if]');
+    await eventually(() => f.bridge.status().messages.some(row => row.id === denied && row.status === 'refused'));
+    f.bridge.setCompactAccess(f.peerId, true);
+    const defaultThreshold = await f.request('[bridge:compact-if]');
+    await eventually(() => f.frames.some(frame => frame.type === 'user' && frame.message.content.includes(defaultThreshold)
+      && frame.message.content.includes('"reasonCode":"below_threshold"') && frame.message.content.includes('"usedPercent":75')
+      && frame.message.content.includes('"abovePercent":75')));
+    expect(server.submissions).toHaveLength(0);
+    f.db.run('DELETE FROM peer_guard');
+    const override = await f.request('[bridge:compact-if abovePercent=74.5]');
+    await eventually(() => f.bridge.status().compactions.find(row => row.id === override)?.status === 'submitted', 5500);
+    expect(server.submissions.map(submission => submission.method)).toEqual(['thread/compact/start']);
+    server.setItems([{ type: 'contextCompaction', id: 'fresh', completedAtMs: Date.now() }]);
+    await eventually(() => f.bridge.status().compactions.find(row => row.id === override)?.status === 'completed');
+  } finally { await f.close(); await server.close(); }
+}, 12000);

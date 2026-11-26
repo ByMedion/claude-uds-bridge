@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, chmodSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, chmodSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
@@ -12,6 +12,7 @@ export async function appServer(root = mkdtempSync('/tmp/codex-app-'), threadId 
   const server = createServer();
   const sockets = new WebSocketServer({ server });
   const turnId = randomUUID();
+  const rolloutPath = join(root, `${threadId}.jsonl`);
   const submissions: { method: string; params: Record<string, unknown> }[] = [];
   const responses: unknown[] = [];
   let state = 'idle';
@@ -32,7 +33,7 @@ export async function appServer(root = mkdtempSync('/tmp/codex-app-'), threadId 
       if (!request.method) { responses.push(request); return; }
       if (!request.id) return;
       const reply = (result: unknown) => socket.send(JSON.stringify({ id: request.id, result }));
-      const thread = { id: threadId, cwd: root, status: { type: loaded ? state : 'notLoaded' }, canAcceptDirectInput: true };
+      const thread = { id: threadId, cwd: root, path: rolloutPath, status: { type: loaded ? state : 'notLoaded' }, canAcceptDirectInput: true };
       if (request.method === 'initialize') reply({ userAgent: 'codex/0.159.2', codexHome: root });
       else if (request.method === 'hooks/list' && hooks !== undefined) reply(hooks);
       else if (request.method === 'thread/loaded/list') reply({ data: loaded ? [threadId] : [], nextCursor: null });
@@ -42,14 +43,19 @@ export async function appServer(root = mkdtempSync('/tmp/codex-app-'), threadId 
           throw new Error('The bridge must not override a live thread setting');
         }
         loaded = true;
-        reply({ thread: { ...thread, status: { type: state } }, approvalPolicy: permissions.approvalPolicy, sandbox: permissions.sandboxPolicy });
+        reply({ thread: { ...thread, status: { type: state } }, approvalPolicy: permissions.approvalPolicy, sandbox: permissions.sandboxPolicy, model: 'fixture-model' });
       } else if (request.method === 'thread/items/list') {
         const start = Number(request.params.cursor ?? 0);
         const limit = request.params.limit ?? 100;
-        reply({ data: items.slice().reverse().slice(start, start + limit).map(item => ({ turnId, item })),
+        reply({ data: items.slice().reverse().slice(start, start + limit).map(item => ({
+          turnId, item, completedAtMs: (item as { completedAtMs?: number }).completedAtMs,
+        })),
           nextCursor: start + limit < items.length ? String(start + limit) : null });
       } else if (request.method === 'thread/queue/list') reply({ data: queue, nextCursor: null });
-      else if (request.method === 'turn/start') {
+      else if (request.method === 'thread/compact/start') {
+        submissions.push(request);
+        reply({});
+      } else if (request.method === 'turn/start') {
         if (!loaded) { socket.send(JSON.stringify({ id: request.id, error: { code: -32600, message: 'Thread is not loaded' } })); return; }
         submissions.push(request);
         if (dropAcknowledgement) { socket.terminate(); return; }
@@ -68,6 +74,7 @@ export async function appServer(root = mkdtempSync('/tmp/codex-app-'), threadId 
     completeReview(review: unknown, targetThread = threadId) { notify('item/autoApprovalReview/completed', { threadId: targetThread, ...review as object }); },
     setHooks(value: unknown) { hooks = value; },
     setItems(value: unknown[]) { items = value; },
+    setRollout(records: unknown[]) { writeFileSync(rolloutPath, records.map(record => JSON.stringify(record)).join('\n') + '\n'); },
     setQueue(value: unknown[]) { queue = value; notify('thread/queue/changed', { threadId }); },
     setLoaded(value: boolean) { loaded = value; },
     unloadOnNextRead() { unloadAfterRead = true; },
