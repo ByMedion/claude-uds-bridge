@@ -33,6 +33,12 @@ const registry = z.object({
   bridgeVersion: z.string().optional(),
 });
 export type Peer = z.infer<typeof registry>;
+export const codexDeliveryFeature = 'codex_delivery_receipt';
+
+export function supportsCodexDelivery(peer: Peer) {
+  return peer.entrypoint === 'codex-claude-uds-bridge' && !!peer.procStart && peer.peerFeatures.includes(codexDeliveryFeature);
+}
+
 export const modeSchema = z.enum(['prompting', 'bypass']);
 export const frameSchema = z.union([
   z.object({ msgV: z.literal(1), type: z.literal('user'), msg_id: uuid, from: z.string(),
@@ -43,6 +49,8 @@ export const frameSchema = z.union([
     action: z.literal('peer_message_status'), orig_msg_id: uuid,
     status: z.enum(['held', 'denied', 'expired', 'delivered', 'refused', 'dropped']), status_detail: z.string().optional(),
     reason: z.string().optional(), drop_reason: z.string().optional(), dropped_msg_ids: z.array(uuid).max(256).optional() }),
+  z.object({ msgV: z.literal(1), type: z.literal('control'), from: z.string(), session_id: uuid,
+    action: z.literal('peer_message_consumed'), orig_msg_id: uuid }),
   z.object({ msgV: z.literal(1), type: z.literal('control'), from: z.string(), session_id: uuid.optional(),
     action: z.literal('notify_when_idle'), msg_id: uuid, from_mode: z.string().optional() }),
   z.object({ msgV: z.literal(1), type: z.literal('control'), from: z.string(), session_id: uuid.optional(),
@@ -155,7 +163,7 @@ export async function register(configDir: string, sessionId: string, address: st
     ...(process.platform === 'darwin' ? { pidDomain: 'darwin' } : {}),
     kind: 'interactive', entrypoint: 'codex-claude-uds-bridge', messagingSocketPath: socketPath(address),
     status, statusUpdatedAt: Date.now(), bridgeVersion: version,
-    peerFeatures: ['notify_idle', 'local_chain', 'compact_request', 'compact_profile_access', conditionalCompactFeature] };
+    peerFeatures: ['notify_idle', 'local_chain', 'compact_request', 'compact_profile_access', conditionalCompactFeature, codexDeliveryFeature] };
   writeFileSync(path, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
   const check = () => {
     const current = z.object({ sessionId: uuid, procStart: z.string() }).parse(ownedJson(path, 256 * 1024));

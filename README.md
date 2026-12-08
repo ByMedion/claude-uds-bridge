@@ -75,6 +75,8 @@ The app-server transport uses `turn/start` with `toolOutput`, which starts or jo
 
 `list_sessions` reports advertised `deliveryModes` and `bridgeVersion`. Only `steer` is available; queue delivery was withdrawn. `send_message` addresses a peer by `sessionId`, not by name; ambiguous registrations are refused.
 
+For Codex-to-Codex coordination, prefer native chat tools. If that route is unavailable, two local receivers advertising `supportsCodexFallback` can exchange text with `send_message`. `status` reports `consumed` when the target's native history includes the matching input. Check [the plugin skill](plugins/claude-uds-bridge/skills/codex-claude-bridge/SKILL.md#coordinate-with-another-codex-chat) for the workflow.
+
 ## Message delivery
 
 Messages use steering: join the active turn, or start one when idle. No delivery marker is required. The optional compatibility argument accepts only `delivery: "steer"`; old queue requests are rejected before sending. The receiver also refuses `[bridge:queue]` and wire `priority: "later"`, including legacy held requests on release, rather than silently steering them.

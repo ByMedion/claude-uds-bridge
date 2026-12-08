@@ -24,6 +24,7 @@ The socket carries newline-delimited UTF-8 JSON, at most 1,048,576 characters pe
 | `control` `notify_when_idle` | UUID `msg_id`, optional `from_mode`, optional `session_id` | Requests one idle notice. |
 | `control` `peer_idle_notice` | `orig_msg_id`, `state`; optional `msg_id`, `finished_at`, `detail`, `from_mode`, `session_id` | The bridge delivers it once, if it matches a request. |
 | `control` `peer_message_status` | `orig_msg_id`, `status`; optional `reason`, `status_detail`, `drop_reason`, up to 256 `dropped_msg_ids`, `session_id` | The bridge keeps it in status and stores `reason` as `status_reason`. |
+| `control` `peer_message_consumed` | `orig_msg_id`, `session_id` | Compatible Codex receivers confirm matching input observed in native history. The sender accepts it from the authenticated registered target and records `consumed` by original message ID. |
 | `control` `rename` | `name` | The bridge drops the frame. |
 | `control` `yield_artifact_replies`, `unyield_artifact_replies`, `artifact_replies_yielded` | Artifact comment handoff | The bridge drops these frames and does not advertise `artifact_yield`. |
 

@@ -16,6 +16,10 @@ The budget and compaction secret live in the existing per-chat SQLite database a
 
 Offline tests cover 100 sends with native-shaped local compaction through the receiver's outbound adapter, two/three-party cycles and recipient changes, full-tail truncation, MCP/receiver restart, refusal of send 101, renewed send after human input, four competing reservation processes, authentication spoofing, malformed chains, legacy behavior, held lineage, legacy queued-record correlation, and input-origin classification. These are synthetic wire peers and a Desktop fixture, not a live Claude acceptance run.
 
+## Codex-to-Codex fallback
+
+For a registered, authenticated Codex receiver, the bridge checks the full eligible chain when it is present. It applies the existing ten-visit and 28-entry limits to that chain. The abbreviated header is still used for peers without verified Codex provenance. The 100-send limit applies to fallback text and replies. A native consumption receipt updates the sender's ledger by original message ID as a control frame, without starting a turn or consuming text allowance.
+
 ## Historical finding in 0.2.4/0.2.5
 
 The guard measures repeated visits in a causal input lineage. It does not count third-party relays exclusively and does not classify the meaning of a message. Consequently, a legitimate executor/orchestrator conversation with different requests and answers can hit the same limit as a feedback loop.

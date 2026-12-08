@@ -1,6 +1,6 @@
 ---
 name: codex-claude-bridge
-description: Coordinate with an existing local Claude session from Codex, including diagnosis and recovery of one or more local Codex bridge receivers. Use native Codex chat tools for Codex-to-Codex coordination.
+description: Coordinate with local Claude or Codex sessions, diagnose and recover bridge receivers, and use the bridge when native Codex chat tools are unavailable.
 ---
 
 # Connect Codex to Claude
@@ -9,7 +9,13 @@ description: Coordinate with an existing local Claude session from Codex, includ
 2. If the receiver is missing or its version differs from MCP, call `diagnose`, then `recover_receiver`. Follow any reported blocker or human hook-review requirement; recovery never grants trust or changes inbox permissions. See [receiver recovery](../../RECEIVER-RECOVERY.md) for exceptional cases.
 3. Send the authorized message with `send_message`. Continue independent work while waiting for the separate reply. The tool description explains transport outcomes, idle subscription and send limits.
 
-For another **Codex chat**, use native `list_threads`, `read_thread`, `wait_threads` and `send_message_to_thread`; discover them by name if deferred. Codex registry entries remain discoverable for Claude to reach them. If native tools cannot reach a Codex target, report the limitation rather than automatically switching to the bridge.
+## Coordinate with another Codex chat
+
+Prefer native `list_threads`, `read_thread`, `wait_threads` and `send_message_to_thread`. Discover deferred tools by name. When the native route is unavailable, use the bridge for an authorized local target.
+
+1. Find the target with `list_sessions` and confirm its Codex identity, project and fresh `sessionId`. Check `supportsCodexFallback` in the listing and in this chat's `status`.
+2. Call `send_message` using that ID. `socket-written` reports a write. `consumed` confirms the input appeared in the recipient's native history. The reply arrives separately.
+3. Check `status` by message ID if delivery is uncertain. Honor permission denials, inbox settings and send limits on either route. Keep earlier uncertain inputs out of automatic retries.
 
 ## Recover several local Codex chats
 
