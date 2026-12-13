@@ -11,6 +11,7 @@ import { PeerGuard } from './guard';
 import { version } from './version';
 import { withDeliveryHelp } from './delivery-help';
 import { automaticMessageLimit, DialogueBudget } from './dialogue';
+import { readSendBudgetEnabled, writeSendBudgetEnabled } from './send-budget-settings';
 import { CompactAccess, type CompactAccessMode } from './compact-access';
 import { checkCompactThreshold, compactRequest, type CompactSkip } from './compact';
 import { formatPeerInput } from './peer-input';
@@ -38,6 +39,7 @@ export class Bridge {
   private db: Database;
   private guard: PeerGuard;
   private budget: DialogueBudget;
+  private readonly sendBudgetSettingsPath: string;
   private compactAccess: CompactAccess;
   private compactTimer?: ReturnType<typeof setTimeout>;
   private unpublishKey?: () => void;
@@ -128,7 +130,8 @@ export class Bridge {
       }
     }).immediate();
     this.guard = new PeerGuard(this.db);
-    this.budget = new DialogueBudget(this.db);
+    this.sendBudgetSettingsPath = join(stateDir, 'send-budget.json');
+    this.budget = new DialogueBudget(this.db, () => readSendBudgetEnabled(this.sendBudgetSettingsPath));
     this.compactAccess = new CompactAccess(this.db, join(stateDir, 'compact-policy.json'));
     this.db.exec(`CREATE TABLE IF NOT EXISTS compaction_requests (
       id TEXT PRIMARY KEY, status TEXT NOT NULL, deadline INTEGER NOT NULL, quiet_since INTEGER,
@@ -970,6 +973,10 @@ export class Bridge {
         this.db.run("UPDATE messages SET status='unknown',status_reason=NULL WHERE id=?", [message.id]);
       }
     }
+  }
+
+  setSendBudgetEnabled(enabled: boolean) {
+    writeSendBudgetEnabled(this.sendBudgetSettingsPath, enabled);
   }
 
   setCompactAccess(sessionId: string, allow: boolean) {

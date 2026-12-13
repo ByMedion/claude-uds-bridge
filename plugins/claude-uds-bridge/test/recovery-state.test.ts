@@ -18,6 +18,7 @@ test('inactive recovery preserves held deadlines, policy, rate guard, provenance
   const bridge = new Bridge(randomUUID(), root, root, join(root, 'ipc.sock'));
   const db = new Database(join(root, `${bridge.threadId}.sqlite`));
   try {
+    bridge.setSendBudgetEnabled(true);
     bridge.beginSession();
     const held = randomUUID(), deadline = Date.now() + 300000;
     db.run("INSERT INTO messages(id,peer_id,direction,text,status,expires_at,local_chain,local_verified) VALUES (?,?,'in','private held payload','held',?,'aaaaaaaaaaaaaaaaaaaaaaaa',1)", [held, randomUUID(), deadline]);

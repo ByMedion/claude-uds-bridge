@@ -6,7 +6,7 @@ export const automaticMessageLimit = 100;
 // Shared by the receiver and every MCP process for this chat. SessionStart and receiver
 // restart deliberately do not recreate this state. Human IDs are remembered permanently.
 export class DialogueBudget {
-  constructor(private db: Database) {
+  constructor(private db: Database, private isEnabled: () => boolean) {
     db.exec(`CREATE TABLE IF NOT EXISTS dialogue_budget (
       singleton INTEGER PRIMARY KEY CHECK(singleton=1), human_input_id TEXT,
       used INTEGER NOT NULL, secret TEXT NOT NULL
@@ -31,7 +31,7 @@ export class DialogueBudget {
       const old = this.db.query<{ charged: number; human_input_id: string | null }, [string]>(
         'SELECT charged,human_input_id FROM dialogue_sends WHERE id=?').get(id);
       if (old?.charged && old.human_input_id === state.human_input_id) return true;
-      if (state.used >= automaticMessageLimit - spare) return false;
+      if (this.isEnabled() && state.used >= automaticMessageLimit - spare) return false;
       this.db.run('INSERT INTO dialogue_sends VALUES (?,?,1) ON CONFLICT(id) DO UPDATE SET human_input_id=excluded.human_input_id,charged=1', [id, state.human_input_id]);
       this.db.run('UPDATE dialogue_budget SET used=used+1 WHERE singleton=1');
       return true;
@@ -57,7 +57,8 @@ export class DialogueBudget {
   secret() { return this.state().secret; }
   status() {
     const state = this.state();
-    return { limit: automaticMessageLimit, used: state.used, remaining: Math.max(0, automaticMessageLimit - state.used),
-      lastHumanInputId: state.human_input_id };
+    const enabled = this.isEnabled();
+    return { enabled, limit: automaticMessageLimit, used: state.used,
+      remaining: enabled ? Math.max(0, automaticMessageLimit - state.used) : null, lastHumanInputId: state.human_input_id };
   }
 }

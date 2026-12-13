@@ -50,6 +50,7 @@ async function dialogue(modern = false) {
     ...(modern && { procStart: await processStart(process.ppid) }),
   }));
   let bridge = new Bridge(desktop.threadId, configDir, join(root, 'state'), desktop.path);
+  bridge.setSendBudgetEnabled(true);
   await bridge.start(directory, root, bridge.beginSession());
   bridge.updateRuntime({ status: 'idle', mode: 'prompting' });
   const inputs: { type: string; id: string; clientId: string | null }[] = [];
@@ -257,9 +258,12 @@ test('authenticated two/three-party cycles share 100 sends across MCP and receiv
       }
     }
     expect(sender.status().automaticMessageBudget).toMatchObject({ limit: 100, used: 100, remaining: 0 });
-    const total = f.frames.filter(frame => frame.type === 'user').length;
+    const isBudgetNotice = (frame: Frame) => frame.type === 'user' && frame.message.content.includes('"event":"peer_budget_exhausted"');
+    const ordinary = () => f.frames.filter(frame => frame.type === 'user' && !isBudgetNotice(frame));
+    const total = ordinary().length;
     await expect(sender.sendMessage(f.peerId, 'One too many', true)).rejects.toThrow('budget exhausted');
-    expect(f.frames.filter(frame => frame.type === 'user')).toHaveLength(total);
+    expect(ordinary()).toHaveLength(total);
+    expect(f.frames.filter(isBudgetNotice)).toHaveLength(1);
     expect(sender.status().idleRequests).toHaveLength(0);
     // A new session ID on the same registered peer process cannot renew this chat's budget.
     const recordPath = join(f.configDir, 'sessions', `${process.ppid}.json`);
@@ -273,6 +277,7 @@ test('authenticated two/three-party cycles share 100 sends across MCP and receiv
     await f.restart();
     sender = new Bridge(f.desktop.threadId, f.configDir, f.stateDir, f.desktop.path);
     await expect(sender.sendMessage(f.peerId, 'Restart is not renewal')).rejects.toThrow('budget exhausted');
+    expect(f.frames.filter(isBudgetNotice)).toHaveLength(1);
     expect(audit.query<{ n: number }, []>('SELECT count(*) AS n FROM messages WHERE direction=\'in\' AND local_verified=1 AND local_chain IS NOT NULL').get()?.n).toBe(100);
     expect(audit.query<{ n: number }, []>('SELECT count(*) AS n FROM messages WHERE direction=\'out\' AND parent_input_id IS NOT NULL').get()?.n).toBe(100);
     f.commitHuman();

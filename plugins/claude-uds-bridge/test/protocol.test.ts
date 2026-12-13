@@ -46,6 +46,7 @@ async function fixture(prefix = '/tmp/uds-protocol-', streamVersion = 11) {
     startedAt: 1700000000000,
   }));
   const bridge = new Bridge(desktop.threadId, configDir, stateDir, desktop.path);
+  bridge.setSendBudgetEnabled(true);
   await bridge.start(directory, root, bridge.beginSession());
   bridge.updateRuntime({ status: 'idle', mode: 'prompting' });
   const db = new Database(join(stateDir, `${desktop.threadId}.sqlite`));

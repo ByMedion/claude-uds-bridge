@@ -52,6 +52,8 @@ Open the same chat and check `diagnose` for a reachable `app-server` and a ready
 
 ## Compaction and troubleshooting
 
+Use `inbox` with `view: "send_limit"` to open the human form for the profile-wide automatic send limit. It is off by default.
+
 To configure Claude-requested context compaction, use the bundled `bridge-compact-access` skill or call `compact_access` directly to open its human form. See [compaction](../../COMPACTION.md) for protocol and native API details. Tool descriptions and status explain grants, progress and final results.
 
 For an IPC router conflict involving JetBrains Air, see [the shared troubleshooting reference](../../IPC-TROUBLESHOOTING.md). Machine-specific preferences belong in local guidance and take precedence over generic troubleshooting options.

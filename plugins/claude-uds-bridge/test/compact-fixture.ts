@@ -8,7 +8,7 @@ import { Bridge } from '../src/bridge';
 import { findPeer, frameSchema, peerAddress, processStart, sendFrames, socketPath, userFrame, type Frame } from '../src/claude';
 import { receiver } from './desktop-fixture';
 
-export async function compactFixture() {
+export async function compactFixture(enableBudget = true) {
   const root = mkdtempSync('/tmp/uds-compact-');
   const desktop = await receiver('idle', false, false, root, 13);
   const configDir = join(root, 'claude'), stateDir = join(root, 'plugin-state', 'claude-uds-bridge'), sockets = join(root, 's');
@@ -32,6 +32,7 @@ export async function compactFixture() {
     procStart: await processStart(process.ppid), sessionId: peerId, messagingSocketPath: peerPath,
     cwd: root, peerProtocol: 1, peerFeatures: [] }), { mode: 0o600 });
   let bridge = new Bridge(desktop.threadId, configDir, stateDir, desktop.path);
+  if (enableBudget) bridge.setSendBudgetEnabled(true);
   const humanId = randomUUID();
   desktop.setHistory({ turns: [{ items: [{ type: 'userMessage', id: humanId }] }] });
   await bridge.start(sockets, root, bridge.beginSession());

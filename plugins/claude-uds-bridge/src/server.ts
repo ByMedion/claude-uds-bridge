@@ -75,7 +75,7 @@ server.registerTool('list_sessions', { description: 'List live local sessions wi
       supportsCodexFallback: supportsCodexDelivery(peer),
       startedAt: peer.startedAt === undefined ? null : new Date(peer.startedAt).toISOString() }))
     .sort((first, second) => (second.startedAt ?? '').localeCompare(first.startedAt ?? ''))));
-server.registerTool('send_message', { description: 'Send authorized ordinary text to a freshly listed local session by sessionId. Prefer native tools for Codex chats. If the native route is unavailable, both Codex receivers must support the bridge fallback. socket-written confirms the socket write. consumed confirms the input appeared in the target Codex history; an answer is separate. Check status for uncertain outcomes and avoid automatic resends. notify_when_idle alone creates one idle subscription. A confirmed human input renews the limit of 100 automatic text sends for this chat.',
+server.registerTool('send_message', { description: 'Send authorized ordinary text to a freshly listed local session by sessionId. Prefer native tools for Codex chats. If the native route is unavailable, both Codex receivers must support the bridge fallback. socket-written confirms the socket write. consumed confirms the input appeared in the target Codex history; an answer is separate. Check status for uncertain outcomes and avoid automatic resends. notify_when_idle alone creates one idle subscription. When the optional 100-send limit for this profile is on, a confirmed human input renews the allowance for this chat.',
   inputSchema: { sessionId: uuid, text: z.string().min(1).max(maxLineLength).optional(), notify_when_idle: z.boolean().default(false),
     delivery: z.literal('steer', { error: 'Queue delivery was withdrawn; use steer' }).default('steer').describe('Optional compatibility argument; ordinary text uses steering by default.') }, annotations: { openWorldHint: true } },
   async ({ sessionId, text, notify_when_idle, delivery }, extra) => result(await current(extra._meta).sendMessage(sessionId, text, notify_when_idle, delivery, callerTurn(extra._meta)?.turn_id)));
@@ -126,9 +126,18 @@ server.registerTool('compact_access', { description: 'Open the human compact-per
   return result({ action: answer.action, ...bridge.status() });
 });
 
-server.registerTool('inbox', { description: 'Open the human form for this chat inbox: view policy sets accept/hold/refuse/default; expiry sets a held-message deadline; held reviews the oldest held message without exposing its body to the model. Only the human form changes policy or releases held input. A held peer request is not approval. Explicit hold requires a policy change before release.',
-  inputSchema: { view: z.enum(['policy', 'held', 'expiry']) }, annotations: { openWorldHint: false } }, async ({ view }, extra) => {
+server.registerTool('inbox', { description: 'Open the human form for this chat inbox: view policy sets accept/hold/refuse/default; expiry sets a held-message deadline; held reviews the oldest held message without exposing its body to the model; send_limit opens the profile-wide automatic send limit switch. Only the human form changes settings or releases held input. A held peer request is not approval. Explicit hold requires a policy change before release.',
+  inputSchema: { view: z.enum(['policy', 'held', 'expiry', 'send_limit']) }, annotations: { openWorldHint: false } }, async ({ view }, extra) => {
   const bridge = current(extra._meta);
+  if (view === 'send_limit') {
+    const { automaticMessageBudget } = bridge.status();
+    const answer = await server.server.elicitInput({ mode: 'form',
+      message: `Automatic send limit for every Codex chat in this profile. Currently ${automaticMessageBudget.enabled ? 'on' : 'off'}. The limit is ${automaticMessageBudget.limit} sends per chat between human messages when on.`,
+      requestedSchema: { type: 'object', properties: { setting: { type: 'string', title: 'Send limit',
+        enum: ['off', 'on'], enumNames: ['Off', 'On'] } }, required: ['setting'] } });
+    if (answer.action === 'accept') bridge.setSendBudgetEnabled(z.enum(['off', 'on']).parse(answer.content?.setting) === 'on');
+    return result({ action: answer.action, ...bridge.status() });
+  }
   if (view === 'expiry') {
     const answer = await server.server.elicitInput({ mode: 'form', message: `Deadline for messages held by the permission-mode comparison. Currently: ${bridge.dialogExpiry()}.`,
       requestedSchema: { type: 'object', properties: { expiry: { type: 'string', title: 'Expiry',
