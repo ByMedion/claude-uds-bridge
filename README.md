@@ -152,6 +152,8 @@ What is missing compared with Claude Code is in [PROTOCOL-COVERAGE.md](plugins/c
 
 Fork 0.2.6 supports native Claude local-chain compaction for authenticated local senders. Each Codex chat has 100 automatic text sends shared across peers and persistent across MCP/receiver restart. A confirmed new human input renews the allowance once; peer replies, tool results and idle notices do not. `status.automaticMessageBudget` shows the remaining allowance. Legacy/unverified peers retain the earlier hop limits. See the [local-dialogue contract and evidence](plugins/claude-uds-bridge/HOP-CHAINS.md).
 
+When native history confirms that an authenticated peer's ordinary task reached a Codex chat whose outgoing budget is exhausted, the bridge sends the original peer a `peer_budget_exhausted` notice by request ID. It also reports a correlated reply refused at the same limit. The fixed notice is attempted once per request and leaves the ordinary send count intact. An allowed compact refused for this reason gets a precise `compact_result` on the same route.
+
 ## Skills
 
 - [bridge-compact-access](plugins/claude-uds-bridge/skills/bridge-compact-access/SKILL.md) is bundled with the plugin and opens the compact-permissions form from the `/` skill menu.

@@ -10,7 +10,7 @@ import { outboundServer, refreshReceiver, sendViaReceiver } from './outbound';
 import { PeerGuard } from './guard';
 import { version } from './version';
 import { withDeliveryHelp } from './delivery-help';
-import { DialogueBudget } from './dialogue';
+import { automaticMessageLimit, DialogueBudget } from './dialogue';
 import { CompactAccess, type CompactAccessMode } from './compact-access';
 import { checkCompactThreshold, compactRequest, type CompactSkip } from './compact';
 import { formatPeerInput } from './peer-input';
@@ -29,6 +29,10 @@ export const policySchema = z.enum(['default', 'accept', 'hold', 'refuse']);
 export const expirySchema = z.enum(['60s', '5m', '10m', 'never']);
 type Policy = z.infer<typeof policySchema>;
 const subscriptionLifetime = 12 * 60 * 60 * 1000;
+const budgetRefusalCode = 'codex_send_budget_exhausted';
+const budgetRefusalDetail = `This Codex chat has used its limit of ${automaticMessageLimit} automatic sends. A new human message in this chat renews the limit.`;
+const compactBudgetRefusal = `Compaction did not start because its result needs a free send. ${budgetRefusalDetail}`;
+const replyBudgetRefusal = `Your message reached this Codex chat. An automatic reply through the bridge is unavailable. ${budgetRefusalDetail}`;
 
 export class Bridge {
   private db: Database;
@@ -100,6 +104,7 @@ export class Bridge {
         delivery_mode: "ALTER TABLE messages ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'steer'",
         local_chain: 'ALTER TABLE messages ADD COLUMN local_chain TEXT',
         local_verified: 'ALTER TABLE messages ADD COLUMN local_verified INTEGER NOT NULL DEFAULT 0',
+        budget_notice_epoch: 'ALTER TABLE messages ADD COLUMN budget_notice_epoch TEXT',
         codex_peer: 'ALTER TABLE messages ADD COLUMN codex_peer INTEGER NOT NULL DEFAULT 0',
         consumption_reported: 'ALTER TABLE messages ADD COLUMN consumption_reported INTEGER NOT NULL DEFAULT 0',
         parent_input_id: 'ALTER TABLE messages ADD COLUMN parent_input_id TEXT',
@@ -137,7 +142,8 @@ export class Bridge {
       PRIMARY KEY(request_id,phase)
     );
     CREATE UNIQUE INDEX IF NOT EXISTS turn_failure_once ON messages(turn_id) WHERE kind='turn-failed';
-    CREATE UNIQUE INDEX IF NOT EXISTS reply_blocked_once ON messages(turn_id,parent_message_id) WHERE kind='reply-blocked'`);
+    CREATE UNIQUE INDEX IF NOT EXISTS reply_blocked_once ON messages(turn_id,parent_message_id) WHERE kind='reply-blocked';
+    CREATE UNIQUE INDEX IF NOT EXISTS budget_refusal_once ON messages(parent_message_id) WHERE kind='budget-refusal'`);
   }
 
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {
@@ -321,7 +327,9 @@ export class Bridge {
       [state.status, Date.now(), state.status, state.mode]);
     this.registration?.update(state.status);
     if (this.listener) void this.exclusive(async () => {
-      if (state.status === 'idle' || this.db.query("SELECT 1 FROM messages WHERE direction='in' AND codex_peer=1 AND awaiting_input=1 LIMIT 1").get()) {
+      const trackBudget = this.budget.status().remaining === 0 ? 1 : 0;
+      if (state.status === 'idle' || this.db.query(`SELECT 1 FROM messages WHERE direction='in' AND awaiting_input=1
+        AND (codex_peer=1 OR (? AND local_verified=1 AND kind='message')) LIMIT 1`).get(trackBudget)) {
         await this.syncInputs();
       }
       if (modeChanged) await this.recheckHeld();
@@ -345,10 +353,14 @@ export class Bridge {
       "SELECT desktop_input_id FROM messages WHERE direction='in' AND awaiting_input=1").all()
       .flatMap(message => message.desktop_input_id ? [message.desktop_input_id] : []);
     const inputs = await readCodexInputs(this.target(), this.threadId, awaiting);
+    const budget = this.budget.status();
+    const epoch = budget.remaining === 0 ? budget.lastHumanInputId ?? '' : null;
     this.db.transaction(() => {
-      for (const input of inputs.consumed) this.db.run(
-        "UPDATE messages SET awaiting_input=0,native_input_id=? WHERE direction='in' AND (desktop_input_id=? OR native_input_id=?) AND status IN ('submitting','started','steered','queued','accepted','unknown')",
-        [input.id, input.clientId, input.id]);
+      for (const input of inputs.consumed) this.db.run(`UPDATE messages SET awaiting_input=0,native_input_id=?,
+        budget_notice_epoch=CASE WHEN ? IS NOT NULL AND awaiting_input=1 AND local_verified=1 AND kind='message'
+          THEN ? ELSE budget_notice_epoch END
+        WHERE direction='in' AND (desktop_input_id=? OR native_input_id=?) AND status IN ('submitting','started','steered','queued','accepted','unknown')`,
+        [input.id, epoch, epoch, input.clientId, input.id]);
     })();
     const latest = inputs.latest;
     if (latest?.user && !this.db.query(`SELECT 1 FROM messages WHERE direction='in'
@@ -356,7 +368,53 @@ export class Bridge {
       this.budget.observeHuman(latest.id);
     }
     await this.reportConsumedPeerInputs();
+    await this.reportExhaustedReplies();
     return inputs;
+  }
+
+  private async reportExhaustedReplies() {
+    const budget = this.budget.status();
+    const epoch = budget.remaining === 0 ? budget.lastHumanInputId ?? '' : null;
+    this.db.run('UPDATE messages SET budget_notice_epoch=NULL WHERE budget_notice_epoch IS NOT NULL AND budget_notice_epoch IS NOT ?', [epoch]);
+    if (epoch === null) return;
+    const pending = this.db.query<Message, [string]>('SELECT * FROM messages WHERE budget_notice_epoch=? ORDER BY rowid').all(epoch);
+    for (const message of pending) {
+      const current = this.budget.status();
+      if (current.remaining === 0 && (current.lastHumanInputId ?? '') === epoch) await this.sendBudgetRefusal(message, 'reply');
+      this.db.run('UPDATE messages SET budget_notice_epoch=NULL WHERE id=? AND budget_notice_epoch=?', [message.id, epoch]);
+    }
+  }
+
+  private async sendBudgetRefusal(message: Message, operation: 'reply' | 'compact') {
+    if (!message.local_verified || !message.peer_address || !message.peer_start) return false;
+    const body = /^<cross-session-message\s[^>]*>\n([\s\S]*)\n<\/cross-session-message>$/.exec(message.text)?.[1] ?? message.text;
+    // A diagnostic from a Codex peer is never itself a request for a reply.
+    if (operation === 'reply' && message.codex_peer
+        && /^\{"event":"(?:peer_budget_exhausted|compact_result)",[^\n]*"reasonCode":"codex_send_budget_exhausted"/.test(body)) return false;
+    const noticeId = randomUUID();
+    try {
+      const peer = findPeerProcess(this.configDir, message.peer_address, message.peer_start);
+      if (peer.sessionId !== message.peer_id) return false;
+      const compact = operation === 'compact';
+      const detail = compact ? compactBudgetRefusal : replyBudgetRefusal;
+      const text = JSON.stringify({ event: compact ? 'compact_result' : 'peer_budget_exhausted',
+        requestId: message.id, status: compact ? 'refused' : 'reply-unavailable', reasonCode: budgetRefusalCode, detail });
+      const receiver = this.receiver();
+      const chain = hopChain(message.text);
+      const frame = userFrame(peer, peerAddress(receiver.messagingSocketPath), receiver.name, this.threadId,
+        noticeId, text, this.runtime().mode, this.ownHop(), chain, 'steer',
+        message.local_chain ? { fullChain: message.local_chain.split(','), secret: this.budget.secret(), replaceLast: true } : undefined);
+      // The fixed diagnostic has its own deduplication by request. Socket and peer limits still apply.
+      const claim = this.db.run(`INSERT OR IGNORE INTO messages(id,peer_id,direction,text,status,peer_address,peer_start,kind,parent_message_id)
+        VALUES (?,?,'out',?,'submitting',?,?,'budget-refusal',?)`, [noticeId, peer.sessionId, text, message.peer_address, message.peer_start, message.id]);
+      if (!claim.changes) return false;
+      const written = await this.writePeer(peer, [frame]);
+      this.db.run('UPDATE messages SET status=? WHERE id=?', [written ? 'socket-written' : 'not-sent', noticeId]);
+      return written;
+    } catch (error) {
+      this.db.run('UPDATE messages SET status=? WHERE id=?', [error instanceof SendRefused ? 'not-sent' : 'unknown', noticeId]);
+      return false;
+    }
   }
 
   private async reportConsumedPeerInputs() {
@@ -524,9 +582,8 @@ export class Bridge {
         this.runtime().mode, this.ownHop(), compact ? origin.chain : origin.fullChain ?? origin.chain, delivery,
         compact ? { fullChain: origin.fullChain ?? origin.chain, secret: this.budget.secret(), replaceLast: !!origin.fullChain } : undefined) : null;
       if (messageFrame) serializeFrame(messageFrame);
-      this.db.transaction(() => {
-        if (id && !this.budget.reserve(id)) throw new SendRefused(
-          'Automatic message budget exhausted (100 sends). A confirmed new human message in this Codex chat is required; peer messages and receiver restart do not renew it. Nothing sent.');
+      const admitted = this.db.transaction(() => {
+        if (id && !this.budget.reserve(id)) return false;
         if (subscriptionId) this.subscribe(subscriptionId, peer, 'out');
         if (id && text) {
           this.db.run("INSERT INTO messages (id,peer_id,direction,text,status,turn_id,peer_address,peer_start,delivery_mode,parent_input_id,hop_chain,local_chain) VALUES (?,?,'out',?,'submitting',?,?,?,?,?,?,?)",
@@ -535,7 +592,15 @@ export class Bridge {
               messageFrame?.local_chain ?? null]);
           frames.push(messageFrame);
         }
+        return true;
       }).immediate();
+      if (!admitted) {
+        const parent = origin?.parentInputId ? this.db.query<Message, [string, string]>(
+          "SELECT * FROM messages WHERE direction='in' AND kind='message' AND native_input_id=? AND peer_id=?")
+          .get(origin.parentInputId, sessionId) : null;
+        if (parent) await this.sendBudgetRefusal(parent, 'reply');
+        throw new SendRefused(`Automatic message budget exhausted (${automaticMessageLimit} sends). A confirmed new human message in this Codex chat is required. The reply was not sent.`);
+      }
       if (subscriptionId) {
         frames.push({ msgV: 1, type: 'control', action: 'notify_when_idle', msg_id: subscriptionId, from: address, from_mode: this.runtime().mode });
       }
@@ -894,6 +959,9 @@ export class Bridge {
       const result = await deliverToCodex(this.target(), this.threadId, inputId, text, message.delivery_mode);
       this.db.run('UPDATE messages SET status=?,turn_id=? WHERE id=?', [result.status, result.turnId, message.id]);
       if (message.status === 'held') await this.receipt(message, 'delivered');
+      if (message.kind === 'message' && message.local_verified && this.budget.status().remaining === 0) {
+        await this.syncInputs().catch(() => { /* Wait for native consumption evidence. */ });
+      }
     } catch (error) {
       if (error instanceof DeliveryNotSubmitted) {
         this.db.run("UPDATE messages SET status='refused',awaiting_input=0,status_reason=? WHERE id=?", [error.message, message.id]);
@@ -971,7 +1039,8 @@ export class Bridge {
       this.db.run("INSERT INTO compaction_requests(id,status,deadline,notice_id,approved) VALUES (?,'waiting',?,?,?)", [message.id, Date.now() + 10 * 60 * 1000, randomUUID(), approved ? 1 : 0]);
       this.db.run("UPDATE messages SET status='compact-waiting' WHERE id=?", [message.id]);
     }).immediate();
-    this.scheduleCompaction();
+    if (request?.kind === 'unconditional' && this.budget.status().remaining === 0) await this.pollCompaction();
+    else this.scheduleCompaction();
   }
 
   private scheduleCompaction() {
@@ -992,15 +1061,20 @@ export class Bridge {
     const message = this.db.query<Message, [string]>('SELECT * FROM messages WHERE id=?').get(row.id)!;
     const request = compactRequest(message.text);
     const abovePercent = request?.kind === 'conditional' ? request.abovePercent ?? undefined : undefined;
-    const finish = async (status: string, reason: string, threshold?: CompactSkip) => {
+    const finish = async (status: string, reason: string, options: { threshold?: CompactSkip; budgetRefusal?: true } = {}) => {
       this.db.run('UPDATE compaction_requests SET status=?,reason=? WHERE id=?', [status, reason, row.id]);
       this.db.run('UPDATE messages SET status=?,status_reason=? WHERE id=?', [`compact-${status}`, reason, row.id]);
-      if (abovePercent === undefined) await this.receipt({ ...message, status_reason: reason }, status === 'completed' ? 'delivered' : 'refused');
-      await this.compactNotice(message, row.notice_id, status, reason, { threshold });
+      if (options.budgetRefusal) {
+        if (!await this.sendBudgetRefusal(message, 'compact')) await this.receipt({ ...message, status_reason: reason }, 'refused');
+      } else {
+        if (abovePercent === undefined) await this.receipt({ ...message, status_reason: reason }, status === 'completed' ? 'delivered' : 'refused');
+        await this.compactNotice(message, row.notice_id, status, reason, options);
+      }
       for (const pending of this.db.query<Message, []>("SELECT * FROM messages WHERE status='pending' AND kind='message' ORDER BY created_at,rowid").all()) await this.route(pending);
     };
+    const finishExhausted = () => finish('refused', compactBudgetRefusal, { budgetRefusal: true });
     const finishSkipped = (skip: CompactSkip) => finish('skipped',
-      skip.reasonCode === 'below_threshold' ? 'Context usage did not exceed the threshold' : 'No current context usage was available', skip);
+      skip.reasonCode === 'below_threshold' ? 'Context usage did not exceed the threshold' : 'No current context usage was available', { threshold: skip });
     const waiting = async (reason: string, resetQuiet = true) => {
       if (!this.db.run(`UPDATE compaction_requests SET reason=?,quiet_since=CASE WHEN ? THEN NULL ELSE quiet_since END
         WHERE id=? AND status='waiting'`, [reason, resetQuiet ? 1 : 0, row.id]).changes) return;
@@ -1012,6 +1086,10 @@ export class Bridge {
         await finish('refused', 'Compact permission, peer identity or inbox policy changed'); return;
       }
       if (Date.now() >= row.deadline) { await finish(row.status === 'waiting' ? 'expired' : 'unknown', 'Compaction deadline reached; no automatic resubmission'); return; }
+      if (row.status === 'waiting' && abovePercent === undefined && this.budget.status().remaining === 0) {
+        await this.syncInputs();
+        if (this.budget.status().remaining === 0) { await finishExhausted(); return; }
+      }
       const observation = await readCompactions(this.target(), this.threadId, row.status === 'waiting' && abovePercent !== undefined);
       if (observation.runtime.mode === 'unknown') { await waiting('permissions_unknown: waiting for known native permissions'); return; }
       if (!row.approved && this.decision(message, observation.runtime.mode) !== 'accept') { await finish('refused', 'Native permission mode changed before compaction'); return; }
@@ -1034,7 +1112,7 @@ export class Bridge {
           await waiting('quiet_period: waiting for a stable idle boundary', false); return;
         }
         if (Date.now() - row.quiet_since < 1000) return;
-        if (!this.budget.reserve(row.notice_id)) { await finish('refused', 'Automatic send budget exhausted; compaction was not dispatched'); return; }
+        if (!this.budget.reserve(row.notice_id)) { await finishExhausted(); return; }
         this.db.run("INSERT OR IGNORE INTO messages(id,peer_id,direction,text,status,peer_address,peer_start,kind,parent_message_id) VALUES (?,?,'out','','compact-notice-reserved',?,?,'compact-result',?)",
           [row.notice_id, message.peer_id, message.peer_address, message.peer_start, row.id]);
         this.db.run("UPDATE compaction_requests SET status='submitting',baseline=?,started_at=? WHERE id=?",
